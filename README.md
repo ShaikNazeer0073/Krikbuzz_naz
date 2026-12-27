@@ -46,6 +46,14 @@ The server creates the `matches`, `balls`, `counters`, `users`, `sessions`,
 `over_states`, and `chat_messages` collections and indexes as needed. In
 Compass, refresh the `krikbuzz` database after the first write.
 
+## Deploy on Render
+
+This app needs a persistent Node.js web service for its WebSocket connection
+and background demo-match simulator. In Render, create a Blueprint from this
+repository and set `MONGODB_URI` to a publicly reachable MongoDB connection
+string (for example, from MongoDB Atlas). `GEMINI_API_KEY` is optional. Do not
+use a local `127.0.0.1` MongoDB URI for a hosted deployment.
+
 ## Features and API
 
 - `GET /api/health` checks the MongoDB connection.
