@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#701b20">
+    <meta name="description" content="Follow the Krikbuzz demo match ball by ball.">
+    <title>Krikbuzz Live</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to match</a>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="Krikbuzz Live home">
+        <span class="brand-mark" aria-hidden="true">K</span>
+        <span>Krikbuzz <span class="brand-light">Live</span></span>
+      </a>
+      <div class="header-status">
+        <span id="connection-status" class="connection-status" role="status" aria-live="polite">
+          Connecting to live score…
+        </span>
+        <button id="account-toggle" class="button button-outline" type="button">Sign in</button>
+      </div>
+    </header>
+
+    <main id="main" class="page-shell">
+      <section class="match-hero" aria-labelledby="match-name">
+        <div class="hero-heading">
+          <div>
+            <p class="eyebrow"><span class="live-dot" aria-hidden="true"></span> DEMO MATCH · LIVE SIMULATION</p>
+            <h1 id="match-name">Krikbuzz Demo Match</h1>
+            <p class="muted">A live ball is simulated every seven seconds.</p>
+          </div>
+          <span id="match-status" class="live-pill">LIVE</span>
+        </div>
+        <div class="score-row">
+          <div>
+            <span class="score-label">SCORE</span>
+            <p id="score-main" class="score-main">—/—</p>
+          </div>
+          <div class="score-stat">
+            <span class="score-label">OVERS</span>
+            <strong id="score-overs">—</strong>
+          </div>
+          <div class="score-stat">
+            <span class="score-label">RUN RATE</span>
+            <strong id="score-rate">—</strong>
+          </div>
+          <div class="score-stat">
+            <span class="score-label">INNINGS</span>
+            <strong id="score-innings">1 / 2</strong>
+          </div>
+        </div>
+        <p id="innings-summary" class="innings-summary">Innings 1: — · Innings 2: —</p>
+        <p id="score-error" class="inline-message" role="status"></p>
+        <p id="ball-announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
+      </section>
+
+      <div id="account-panel" class="account-panel panel" hidden>
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">YOUR ACCOUNT</p>
+            <h2 id="auth-title">Welcome to the match</h2>
+          </div>
+          <button id="account-close" class="icon-button" type="button" aria-label="Close account panel">×</button>
+        </div>
+        <div id="account-details" hidden>
+          <p id="account-greeting" class="muted"></p>
+          <button id="signout-button" class="button button-outline" type="button">Sign out</button>
+        </div>
+        <div id="auth-content">
+          <div class="mode-switch" role="group" aria-label="Choose sign-in or sign-up">
+            <button id="login-mode" class="mode-button is-active" type="button" aria-pressed="true">Sign in</button>
+            <button id="signup-mode" class="mode-button" type="button" aria-pressed="false">Create account</button>
+          </div>
+          <form id="auth-form">
+            <label id="name-field" class="form-field" hidden>
+              <span>Name</span>
+              <input id="auth-name" name="name" autocomplete="name" maxlength="80">
+            </label>
+            <label class="form-field">
+              <span>Email</span>
+              <input id="auth-email" name="email" type="email" autocomplete="email" required maxlength="254">
+            </label>
+            <label class="form-field">
+              <span>Password</span>
+              <input id="auth-password" name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="72">
+            </label>
+            <button id="auth-submit" class="button button-primary" type="submit">Sign in</button>
+            <p id="auth-message" class="inline-message" role="status" aria-live="polite"></p>
+          </form>
+        </div>
+      </div>
+
+      <div class="content-grid">
+        <div class="main-column">
+          <section class="panel" aria-labelledby="feed-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">RIGHT NOW</p>
+                <h2 id="feed-heading">Ball-by-ball</h2>
+              </div>
+              <span id="ball-count" class="count-pill">Loading…</span>
+            </div>
+            <p id="feed-message" class="muted" role="status">Loading the latest deliveries…</p>
+            <ol id="ball-list" class="ball-list" aria-label="Ball-by-ball feed" aria-live="off"></ol>
+          </section>
+
+          <section class="panel" aria-labelledby="prediction-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">PLAY ALONG</p>
+                <h2 id="prediction-heading">Predict the next over</h2>
+              </div>
+              <span id="prediction-over-label" class="count-pill">Over —</span>
+            </div>
+            <p class="muted">Pick the total runs for the next over. Your pick locks as soon as it starts.</p>
+            <form id="prediction-form" class="prediction-form">
+              <label class="form-field">
+                <span>Runs in <span id="prediction-over-text">—</span></span>
+                <select id="prediction-bucket" name="bucket" required>
+                  <option value="0-5">0–5 runs</option>
+                  <option value="6-10">6–10 runs</option>
+                  <option value="11+">11 or more runs</option>
+                </select>
+              </label>
+              <button id="prediction-submit" class="button button-primary" type="submit">Submit prediction</button>
+            </form>
+            <p id="prediction-message" class="inline-message" role="status" aria-live="polite"></p>
+            <p id="prediction-help" class="small-note" role="status" aria-live="polite"></p>
+            <p class="small-note">10 points for an exact bucket, 3 points for an adjacent bucket.</p>
+          </section>
+
+          <section class="panel" aria-labelledby="ask-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">MATCH DATA ONLY</p>
+                <h2 id="ask-heading">Ask the match</h2>
+              </div>
+              <span class="ai-badge">AI ASSIST</span>
+            </div>
+            <form id="ask-form" class="ask-form">
+              <label class="form-field">
+                <span>Your question</span>
+                <input id="ask-question" name="question" maxlength="500" required placeholder="What is the current score?">
+              </label>
+              <button class="button button-primary" type="submit">Ask</button>
+            </form>
+            <p id="ask-answer" class="answer-box" role="status" aria-live="polite">Answers use only recorded match data.</p>
+          </section>
+        </div>
+
+        <aside class="side-column" aria-label="Match community">
+          <section class="panel" aria-labelledby="leaderboard-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">FAN PICKS</p>
+                <h2 id="leaderboard-heading">Leaderboard</h2>
+              </div>
+              <span class="trophy-mark" aria-hidden="true">★</span>
+            </div>
+            <p id="leaderboard-message" class="muted" role="status">Loading leaderboard…</p>
+            <ol id="leaderboard-list" class="leaderboard-list" aria-label="Prediction points"></ol>
+          </section>
+
+          <section class="panel chat-panel" aria-labelledby="chat-heading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">BE PART OF IT</p>
+                <h2 id="chat-heading">Live chat</h2>
+              </div>
+              <span class="chat-live">LIVE</span>
+            </div>
+            <p id="chat-login-hint" class="small-note">Sign in to join the conversation. Messages are moderated before posting.</p>
+            <ol id="chat-list" class="chat-list" aria-label="Recent chat messages" aria-live="off"></ol>
+            <p id="chat-announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
+            <form id="chat-form" class="chat-form">
+              <label class="visually-hidden" for="chat-text">Write a chat message</label>
+              <input id="chat-text" name="text" maxlength="280" placeholder="Say something about the match…" required>
+              <button class="button button-primary" type="submit" aria-label="Send chat message">Send</button>
+            </form>
+            <p id="chat-message" class="inline-message" role="status" aria-live="polite"></p>
+          </section>
+        </aside>
+      </div>
+
+      <footer class="page-footer">
+        <p>Krikbuzz Live · Demo match data is simulated.</p>
+        <button id="simulate-button" class="button button-outline button-small" type="button" hidden>Simulate one ball</button>
+      </footer>
+    </main>
+  </body>
+</html>
