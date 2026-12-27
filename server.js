@@ -22,6 +22,8 @@ const {
 
 const DEMO_MATCH_ID = 'demo';
 const BALL_INTERVAL_MS = Number(process.env.BALL_INTERVAL_MS || 2500);
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const IS_STANDALONE = require.main === module;
 const SESSION_DAYS = 30;
 const CHAT_WINDOW_MS = 10_000;
 const CHAT_MAX_MESSAGES = 5;
@@ -58,10 +60,28 @@ app.use(express.json({ limit: '16kb' }));
 
 app.get('/api/health', asyncRoute(async (_req, res) => {
   try {
+    await ensureReady();
     await database.ping();
     res.json({ status: 'ok' });
-  } catch {
-    throw httpError(503, 'MongoDB is unavailable.');
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    const reason = !process.env.MONGODB_URI
+      ? 'MONGODB_URI is not configured.'
+      : 'MongoDB is unavailable.';
+    throw httpError(503, reason);
+  }
+}));
+
+app.use('/api', asyncRoute(async (_req, _res, next) => {
+  try {
+    await ensureReady();
+    next();
+  } catch (error) {
+    console.error('App initialization failed:', error.message);
+    const reason = !process.env.MONGODB_URI
+      ? 'MONGODB_URI is not configured on the server.'
+      : 'Database is currently unavailable.';
+    throw httpError(503, reason);
   }
 }));
 
@@ -106,6 +126,7 @@ app.get('/api/auth/me', authenticate, asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/matches', asyncRoute(async (_req, res) => {
+  await maybeAdvanceDemoBall();
   res.json(await database.getMatches());
 }));
 
@@ -116,6 +137,7 @@ app.get('/api/matches/:id/balls', asyncRoute(async (req, res) => {
   if (!/^\d+$/.test(String(since)) || !Number.isSafeInteger(sinceNumber)) {
     throw httpError(400, 'since must be a non-negative integer.');
   }
+  await maybeAdvanceDemoBall();
   res.json({ balls: await database.getBalls(req.params.id, sinceNumber) });
 }));
 
@@ -185,6 +207,12 @@ app.post('/api/matches/:id/chat', authenticate, asyncRoute(async (req, res) => {
       name: req.user.name,
       text
     });
+    lastSyncedChatAt = message.created_at;
+    publishedChatIds.add(message.id);
+    if (publishedChatIds.size > 200) {
+      const oldest = publishedChatIds.values().next().value;
+      publishedChatIds.delete(oldest);
+    }
     publishEvent({ type: 'chat', message });
     res.status(201).json({ message });
   } catch (error) {
@@ -294,14 +322,21 @@ server.on('upgrade', (request, socket, head) => {
     return;
   }
 
-  webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
-    webSocketServer.emit('connection', webSocket, sinceNumber);
+  ensureReady().then(() => {
+    webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+      webSocketServer.emit('connection', webSocket, sinceNumber);
+    });
+  }).catch((error) => {
+    console.error('WebSocket upgrade failed:', error.message);
+    socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+    socket.destroy();
   });
 });
 
 webSocketServer.on('connection', (webSocket, since) => {
   const state = { lastSent: since, replaying: true, pending: [] };
   subscribers.set(webSocket, state);
+  scheduleNextBall();
 
   webSocket.on('close', () => subscribers.delete(webSocket));
   webSocket.on('error', (error) => {
@@ -309,10 +344,12 @@ webSocketServer.on('connection', (webSocket, since) => {
     subscribers.delete(webSocket);
   });
 
-  replayBalls(webSocket, state).catch((error) => {
-    console.error('Could not replay demo match balls:', error.message);
-    webSocket.close(1011, 'Unable to load ball history');
-  });
+  maybeAdvanceDemoBall()
+    .then(() => replayBalls(webSocket, state))
+    .catch((error) => {
+      console.error('Could not replay demo match balls:', error.message);
+      webSocket.close(1011, 'Unable to load ball history');
+    });
 });
 
 function asyncRoute(handler) {
@@ -460,17 +497,85 @@ let currentInnings = 1;
 let legalBallCount = 0n;
 let wicketsInCurrentInnings = 0;
 let outcomeIndex = 0;
+let highestPublishedSeq = 0;
+let lastSyncedChatAt = new Date();
+const publishedChatIds = new Set();
 let demoBallQueue = Promise.resolve();
 let simulationTimer;
 let shuttingDown = false;
+let initPromise = null;
+let adminProvisioned = false;
 
-function insertDemoBall() {
-  const pending = demoBallQueue.then(insertNextDemoBall);
+function insertDemoBall({ skipThrottle = true, syncFromDb = IS_VERCEL } = {}) {
+  const pending = demoBallQueue.then(() => insertNextDemoBall({ skipThrottle, syncFromDb }));
   demoBallQueue = pending.catch(() => {});
   return pending;
 }
 
-async function insertNextDemoBall() {
+async function syncProgressFromDb() {
+  const existingBalls = await database.getBalls(DEMO_MATCH_ID, 0);
+  const storedCycle = await database.getMatchCycle(DEMO_MATCH_ID);
+  const progress = getMatchProgress(existingBalls, storedCycle);
+  currentCycle = progress.cycle;
+  if (progress.matchComplete) {
+    currentCycle = await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
+    currentInnings = 1;
+    legalBallCount = 0n;
+    wicketsInCurrentInnings = 0;
+  } else {
+    currentInnings = progress.currentInnings;
+    legalBallCount = BigInt(progress.innings[currentInnings - 1].legalBalls);
+    wicketsInCurrentInnings = progress.innings[currentInnings - 1].wickets;
+  }
+  const latestSeq = existingBalls.length ? existingBalls[existingBalls.length - 1].seq : 0;
+  highestPublishedSeq = Math.max(highestPublishedSeq, latestSeq);
+  outcomeIndex = latestSeq;
+}
+
+async function maybeAdvanceDemoBall() {
+  if (!initPromise) return;
+  try {
+    const acquired = await database.tryAcquireBallSlot(DEMO_MATCH_ID, Math.max(500, BALL_INTERVAL_MS - 150));
+    if (acquired) {
+      await insertDemoBall({ skipThrottle: true, syncFromDb: IS_VERCEL });
+    }
+  } catch (error) {
+    console.error('Could not advance demo ball:', error.message);
+  }
+}
+
+async function syncCrossInstanceEvents() {
+  if (!subscribers.size) return;
+  try {
+    const newBalls = await database.getBalls(DEMO_MATCH_ID, highestPublishedSeq);
+    for (const ball of newBalls) {
+      highestPublishedSeq = Math.max(highestPublishedSeq, ball.seq);
+      publishEvent({ type: 'ball', seq: ball.seq, ball });
+    }
+    const newMessages = await database.getChatMessagesSince(DEMO_MATCH_ID, lastSyncedChatAt);
+    for (const message of newMessages) {
+      if (message.created_at > lastSyncedChatAt) lastSyncedChatAt = message.created_at;
+      if (publishedChatIds.has(message.id)) continue;
+      publishedChatIds.add(message.id);
+      if (publishedChatIds.size > 200) {
+        const oldest = publishedChatIds.values().next().value;
+        publishedChatIds.delete(oldest);
+      }
+      publishEvent({ type: 'chat', message });
+    }
+  } catch (error) {
+    console.error('Cross-instance sync failed:', error.message);
+  }
+}
+
+async function insertNextDemoBall({ skipThrottle = true, syncFromDb = false } = {}) {
+  if (!skipThrottle) {
+    const acquired = await database.tryAcquireBallSlot(DEMO_MATCH_ID, Math.max(500, BALL_INTERVAL_MS - 150));
+    if (!acquired) return null;
+  }
+  if (syncFromDb) {
+    await syncProgressFromDb();
+  }
   const outcome = DEMO_OUTCOMES[outcomeIndex % DEMO_OUTCOMES.length];
   outcomeIndex += 1;
   const ball = {
@@ -486,6 +591,10 @@ async function insertNextDemoBall() {
   await database.markOverStarted(DEMO_MATCH_ID, ball.innings, ball.over_number + 1, currentCycle);
   ball.commentary = commentaryTemplate(ball);
   const savedBall = await database.insertBall(ball);
+  if (skipThrottle) {
+    await database.touchLastBallAt(DEMO_MATCH_ID).catch(() => {});
+  }
+  highestPublishedSeq = Math.max(highestPublishedSeq, savedBall.seq);
   if (savedBall.extra_type === 'none') legalBallCount += 1n;
   wicketsInCurrentInnings += savedBall.wickets;
   publishEvent({ type: 'ball', seq: savedBall.seq, ball: savedBall });
@@ -517,11 +626,10 @@ async function insertNextDemoBall() {
       legalBallCount = 0n;
       wicketsInCurrentInnings = 0;
     } else {
-      currentCycle += 1;
+      currentCycle = await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
       currentInnings = 1;
       legalBallCount = 0n;
       wicketsInCurrentInnings = 0;
-      await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
       publishEvent({ type: 'cycle_started', cycle: currentCycle });
       publishEvent({ type: 'leaderboard' });
     }
@@ -537,10 +645,17 @@ async function insertNextDemoBall() {
 }
 
 function scheduleNextBall() {
-  if (shuttingDown) return;
+  if (shuttingDown || simulationTimer) return;
+  if (!IS_STANDALONE && subscribers.size === 0) return;
   simulationTimer = setTimeout(async () => {
+    simulationTimer = undefined;
     try {
-      await insertDemoBall();
+      if (IS_STANDALONE) {
+        await insertDemoBall({ skipThrottle: true, syncFromDb: false });
+      } else {
+        await insertDemoBall({ skipThrottle: false, syncFromDb: true });
+        await syncCrossInstanceEvents();
+      }
     } catch (error) {
       console.error('Could not save demo ball:', error.message);
     }
@@ -573,31 +688,40 @@ async function provisionAdminFromEnv() {
   console.log('Admin account provisioned from environment.');
 }
 
+async function ensureReady() {
+  if (!initPromise) {
+    initPromise = (async () => {
+      await database.connect(process.env.MONGODB_URI);
+      await database.initializeDemoMatch(DEMO_MATCH_ID, 'Krikbuzz Demo Match');
+      await syncProgressFromDb();
+      const recentChat = await database.getChatMessages(DEMO_MATCH_ID, 10);
+      if (recentChat.length) {
+        lastSyncedChatAt = recentChat[recentChat.length - 1].created_at;
+        for (const msg of recentChat) publishedChatIds.add(msg.id);
+      }
+      if (!adminProvisioned) {
+        await provisionAdminFromEnv();
+        adminProvisioned = true;
+      }
+      if (IS_STANDALONE) {
+        const existingBalls = await database.getBalls(DEMO_MATCH_ID, 0);
+        for (const ball of existingBalls) {
+          if (!ball.commentary) {
+            await database.updateCommentary(ball.seq, commentaryTemplate(ball));
+          }
+        }
+        await database.setMatchStatus(DEMO_MATCH_ID, 'live');
+      }
+    })().catch((error) => {
+      initPromise = null;
+      throw error;
+    });
+  }
+  return initPromise;
+}
+
 async function start() {
-  await database.connect(process.env.MONGODB_URI);
-  await database.initializeDemoMatch(DEMO_MATCH_ID, 'Krikbuzz Demo Match');
-  const existingBalls = await database.getBalls(DEMO_MATCH_ID, 0);
-  const storedCycle = await database.getMatchCycle(DEMO_MATCH_ID);
-  const progress = getMatchProgress(existingBalls, storedCycle);
-  currentCycle = progress.cycle;
-  if (progress.matchComplete) {
-    currentCycle += 1;
-    currentInnings = 1;
-    legalBallCount = 0n;
-    wicketsInCurrentInnings = 0;
-    await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
-  } else {
-    currentInnings = progress.currentInnings;
-    legalBallCount = BigInt(progress.innings[currentInnings - 1].legalBalls);
-    wicketsInCurrentInnings = progress.innings[currentInnings - 1].wickets;
-    await database.setMatchStatus(DEMO_MATCH_ID, 'live');
-  }
-  for (const ball of existingBalls) {
-    if (!ball.commentary) {
-      await database.updateCommentary(ball.seq, commentaryTemplate(ball));
-    }
-  }
-  await provisionAdminFromEnv();
+  await ensureReady();
 
   const port = Number(process.env.PORT || 3000);
   await new Promise((resolve, reject) => {
@@ -632,7 +756,7 @@ async function shutdown(signal) {
   });
 }
 
-if (require.main === module) {
+if (IS_STANDALONE) {
   start().catch(async (error) => {
     console.error('Server startup failed:', error.message);
     await database.close();
@@ -643,12 +767,18 @@ if (require.main === module) {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-module.exports = {
+// Export the http.Server instance directly so Vercel Functions (Fluid Compute)
+// can handle both Express HTTP routes and native WebSocket upgrades.
+Object.assign(server, {
   app,
   server,
   start,
+  ensureReady,
   insertDemoBall,
   reserveChatSlot,
   acceptChatSlot,
-  releaseChatSlot
-};
+  releaseChatSlot,
+  config: { maxDuration: 300 }
+});
+
+module.exports = server;

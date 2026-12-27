@@ -46,17 +46,27 @@ The server creates the `matches`, `balls`, `counters`, `users`, `sessions`,
 `over_states`, and `chat_messages` collections and indexes as needed. In
 Compass, refresh the `krikbuzz` database after the first write.
 
-## Deploy on Render (not Vercel)
+## Deploy on Vercel
 
-Vercel serverless functions do not support persistent WebSocket connections
-(`/ws`) or an always-running background ball simulator, which causes
-`FUNCTION_INVOCATION_FAILED` (HTTP 500) when deploying this Express + `ws`
-server there.
+This app supports **Vercel Functions with Fluid Compute and native WebSockets**
+via `vercel.json` and `module.exports = server` in `server.js`:
 
-Deploy on a persistent Node.js host such as **Render** (using the included
-`render.yaml` Blueprint) or Railway. Set `MONGODB_URI` to a publicly reachable
-MongoDB Atlas connection string (`mongodb+srv://...`). `GEMINI_API_KEY` is
-optional. Do not use a local `127.0.0.1` MongoDB URI for a hosted deployment.
+1. Import `ShaikNazeer0073/Krikbuzz_naz` in Vercel (keep Fluid Compute enabled,
+   which is the default).
+2. In **Project Settings → Environment Variables**, set:
+   - `MONGODB_URI`: a publicly reachable **MongoDB Atlas** URI
+     (`mongodb+srv://...`, Network Access allowing `0.0.0.0/0`). Do **not** use
+     `127.0.0.1` on Vercel.
+   - `GEMINI_API_KEY` (optional): if unset or slow, commentary, Q&A, and chat
+     moderation fall back cleanly to local logic.
+   - `ADMIN_EMAIL` and `ADMIN_PASSWORD` (optional): provisions the admin account
+     for `POST /api/matches/demo/simulate`.
+3. Redeploy. Vercel serves `public/` from the CDN and routes `/api/*` and `/ws`
+   to `server.js`. Clients automatically reconnect with `since=<lastSeq>` when
+   a Fluid Compute WebSocket instance recycles after `maxDuration` (300s).
+
+You can also run the same app on a persistent Node.js host such as Render
+(using the included `render.yaml`).
 
 ## Features and API
 

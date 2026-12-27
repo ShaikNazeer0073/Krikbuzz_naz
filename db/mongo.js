@@ -13,7 +13,16 @@ let chatMessages;
 
 async function connect(uri) {
   if (!uri) {
-    throw new Error('MONGODB_URI is required. Copy .env.example to .env and configure it.');
+    throw new Error('MONGODB_URI is required. Set it in .env locally or in your Vercel project Environment Variables.');
+  }
+
+  if (client && database) {
+    try {
+      await database.command({ ping: 1 });
+      return;
+    } catch {
+      await close().catch(() => {});
+    }
   }
 
   client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 });
@@ -81,10 +90,36 @@ async function getMatchCycle(matchId) {
   return doc?.cycle || 1;
 }
 
-async function startNextMatchCycle(matchId, nextCycle) {
+async function startNextMatchCycle(matchId, currentCycle) {
+  const nextCycle = currentCycle + 1;
+  await matches.updateOne(
+    { _id: matchId, cycle: currentCycle },
+    { $set: { cycle: nextCycle, status: 'live', updated_at: new Date() } }
+  );
+  return getMatchCycle(matchId);
+}
+
+async function tryAcquireBallSlot(matchId, intervalMs) {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - intervalMs);
+  const result = await matches.findOneAndUpdate(
+    {
+      _id: matchId,
+      $or: [
+        { last_ball_at: { $lte: cutoff } },
+        { last_ball_at: { $exists: false } }
+      ]
+    },
+    { $set: { last_ball_at: now } },
+    { returnDocument: 'after' }
+  );
+  return Boolean(result);
+}
+
+async function touchLastBallAt(matchId) {
   await matches.updateOne(
     { _id: matchId },
-    { $set: { cycle: nextCycle, status: 'live', updated_at: new Date() } }
+    { $set: { last_ball_at: new Date() } }
   );
 }
 
@@ -366,6 +401,23 @@ async function getChatMessages(matchId, limit = 50) {
   }));
 }
 
+async function getChatMessagesSince(matchId, afterDate, limit = 50) {
+  const filter = { match_id: matchId };
+  if (afterDate instanceof Date) filter.created_at = { $gte: afterDate };
+  const documents = await chatMessages.find(filter)
+    .sort({ created_at: 1, _id: 1 })
+    .limit(limit)
+    .toArray();
+  return documents.map(({ _id, match_id, user_id, name, text, created_at }) => ({
+    id: String(_id),
+    match_id,
+    user_id,
+    name,
+    text,
+    created_at
+  }));
+}
+
 async function close() {
   if (client) {
     await client.close();
@@ -379,6 +431,8 @@ module.exports = {
   initializeDemoMatch,
   getMatchCycle,
   startNextMatchCycle,
+  tryAcquireBallSlot,
+  touchLastBallAt,
   ping,
   getMatches,
   getScoreboard,
@@ -400,5 +454,6 @@ module.exports = {
   findSessionUser,
   createChatMessage,
   getChatMessages,
+  getChatMessagesSince,
   close
 };

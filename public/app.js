@@ -281,12 +281,14 @@ function connectSocket() {
       byId('connection-status').classList.add('is-offline');
     }
   });
-  socket.addEventListener('close', () => {
+  socket.addEventListener('close', (event) => {
+    const cleanRecycle = event.code === 1000 || event.code === 1001;
+    const delay = cleanRecycle ? 300 : state.reconnectDelay;
     byId('connection-status').textContent = 'Connection lost; reconnecting…';
     byId('connection-status').classList.add('is-offline');
     clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = setTimeout(connectSocket, state.reconnectDelay);
-    state.reconnectDelay = Math.min(state.reconnectDelay * 2, 15000);
+    state.reconnectTimer = setTimeout(connectSocket, delay);
+    state.reconnectDelay = cleanRecycle ? 1000 : Math.min(state.reconnectDelay * 2, 15000);
   });
   socket.addEventListener('error', () => socket.close());
 }
