@@ -65,3 +65,24 @@ test('ten wickets can end an innings before 50 overs', () => {
   assert.equal(isInningsComplete(summarizeInnings(balls)), true);
   assert.equal(getMatchProgress(balls).currentInnings, 2);
 });
+
+test('match progress scopes scoreboard to the active cycle when looping', () => {
+  const cycle1 = Array.from({ length: 10 }, (_, index) => ({
+    cycle: 1,
+    innings: 1,
+    over_number: 0,
+    ball_number: index + 1,
+    runs: 4,
+    wickets: 1,
+    extra_type: 'none'
+  }));
+  const cycle2 = [
+    { cycle: 2, innings: 1, over_number: 0, ball_number: 1, runs: 6, wickets: 0, extra_type: 'none' }
+  ];
+  const progress = getMatchProgress([...cycle1, ...cycle2], 2);
+  assert.equal(progress.cycle, 2);
+  assert.equal(progress.currentInnings, 1);
+  assert.equal(progress.innings[0].runs, 6);
+  assert.equal(progress.innings[0].wickets, 0);
+  assert.equal(progress.innings[0].overs, '0.1');
+});

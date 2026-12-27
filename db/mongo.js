@@ -16,7 +16,7 @@ async function connect(uri) {
     throw new Error('MONGODB_URI is required. Copy .env.example to .env and configure it.');
   }
 
-  client = new MongoClient(uri);
+  client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 });
   await client.connect();
   database = client.db();
   matches = database.collection('matches');
@@ -42,7 +42,7 @@ async function connect(uri) {
 async function initializeDemoMatch(id, name) {
   await matches.updateOne(
     { _id: id },
-    { $setOnInsert: { name, status: 'live', created_at: new Date() } },
+    { $setOnInsert: { name, status: 'live', cycle: 1, created_at: new Date() } },
     { upsert: true }
   );
 
@@ -53,14 +53,39 @@ async function initializeDemoMatch(id, name) {
     { upsert: true }
   );
 
-  const existingOvers = await balls.aggregate([
-    { $match: { match_id: id } },
-    { $group: { _id: { innings: '$innings', over_number: '$over_number' } } }
-  ]).toArray();
-  for (const { _id } of existingOvers) {
-    await markOverStarted(id, _id.innings, _id.over_number + 1);
+  const matchDoc = await matches.findOne({ _id: id }, { projection: { cycle: 1 } });
+  const activeCycle = Math.max(matchDoc?.cycle || 1, latestBall?.cycle || 1);
+  if (matchDoc?.cycle !== activeCycle) {
+    await matches.updateOne({ _id: id }, { $set: { cycle: activeCycle } });
   }
 
+  const existingOvers = await balls.aggregate([
+    { $match: { match_id: id } },
+    {
+      $group: {
+        _id: {
+          cycle: { $ifNull: ['$cycle', 1] },
+          innings: '$innings',
+          over_number: '$over_number'
+        }
+      }
+    }
+  ]).toArray();
+  for (const { _id } of existingOvers) {
+    await markOverStarted(id, _id.innings, _id.over_number + 1, _id.cycle);
+  }
+}
+
+async function getMatchCycle(matchId) {
+  const doc = await matches.findOne({ _id: matchId }, { projection: { cycle: 1 } });
+  return doc?.cycle || 1;
+}
+
+async function startNextMatchCycle(matchId, nextCycle) {
+  await matches.updateOne(
+    { _id: matchId },
+    { $set: { cycle: nextCycle, status: 'live', updated_at: new Date() } }
+  );
 }
 
 async function ping() {
@@ -81,11 +106,12 @@ async function getMatches() {
 }
 
 async function getScoreboard(matchId) {
+  const cycle = await getMatchCycle(matchId);
   const matchBalls = await balls.find(
     { match_id: matchId },
-    { projection: { _id: 0, innings: 1, over_number: 1, runs: 1, wickets: 1, extra_type: 1 } }
+    { projection: { _id: 0, cycle: 1, innings: 1, over_number: 1, runs: 1, wickets: 1, extra_type: 1 } }
   ).sort({ seq: 1 }).toArray();
-  return getMatchProgress(matchBalls);
+  return getMatchProgress(matchBalls, cycle);
 }
 
 async function setMatchStatus(matchId, status) {
@@ -108,7 +134,8 @@ async function insertBall(ball) {
   const savedBall = {
     ...ball,
     seq: counter.value,
-    match_id: 'demo',
+    match_id: ball.match_id || 'demo',
+    cycle: ball.cycle || 1,
     commentary: ball.commentary || '',
     created_at: new Date()
   };
@@ -120,13 +147,14 @@ async function updateCommentary(seq, commentary) {
   await balls.updateOne({ seq }, { $set: { commentary } });
 }
 
-async function markOverStarted(matchId, innings, over) {
+async function markOverStarted(matchId, innings, over, cycle = 1) {
   await overStates.updateOne(
-    { _id: overStateId(matchId, innings, over) },
+    { _id: overStateId(matchId, innings, over, cycle) },
     {
       $set: { started: true },
       $setOnInsert: {
         match_id: matchId,
+        cycle,
         innings,
         over,
         predictions: [],
@@ -137,25 +165,27 @@ async function markOverStarted(matchId, innings, over) {
   );
 }
 
-async function cancelUnstartedOver(matchId, innings, over) {
+async function cancelUnstartedOver(matchId, innings, over, cycle = 1) {
   await overStates.updateOne(
-    { _id: overStateId(matchId, innings, over), started: { $ne: true } },
+    { _id: overStateId(matchId, innings, over, cycle), started: { $ne: true } },
     { $set: { started: true, cancelled: true } }
   );
 }
 
-async function submitPrediction({ matchId, innings, over, userId, bucket }) {
+async function submitPrediction({ matchId, innings, over, userId, bucket, cycle = 1 }) {
   const prediction = { user_id: userId, bucket, created_at: new Date(), points: 0 };
+  const stateId = overStateId(matchId, innings, over, cycle);
   try {
     const result = await overStates.findOneAndUpdate(
       {
-        _id: overStateId(matchId, innings, over),
+        _id: stateId,
         started: { $ne: true },
         predictions: { $not: { $elemMatch: { user_id: userId } } }
       },
       {
         $setOnInsert: {
           match_id: matchId,
+          cycle,
           innings,
           over,
           started: false
@@ -165,21 +195,22 @@ async function submitPrediction({ matchId, innings, over, userId, bucket }) {
       { upsert: true, returnDocument: 'after' }
     );
     if (result) {
-      return { prediction: publicPrediction(result.predictions.at(-1), innings, over) };
+      return { prediction: publicPrediction(result.predictions.at(-1), innings, over, cycle) };
     }
   } catch (error) {
     if (error.code !== 11000) throw error;
   }
 
-  const state = await overStates.findOne({ _id: overStateId(matchId, innings, over) });
+  const state = await overStates.findOne({ _id: stateId });
   if (state?.predictions?.some((entry) => entry.user_id === userId)) {
     return { error: 'You already predicted for this over.', code: 'duplicate' };
   }
   return { error: 'Predictions are locked because this over has started.', code: 'locked' };
 }
 
-function publicPrediction(prediction, innings, over) {
+function publicPrediction(prediction, innings, over, cycle = 1) {
   return {
+    cycle,
     innings,
     over,
     bucket: prediction.bucket,
@@ -188,17 +219,20 @@ function publicPrediction(prediction, innings, over) {
   };
 }
 
-function overStateId(matchId, innings, over) {
-  return `${matchId}:${innings}:${over}`;
+function overStateId(matchId, innings, over, cycle = 1) {
+  return cycle > 1 ? `${matchId}:${cycle}:${innings}:${over}` : `${matchId}:${innings}:${over}`;
 }
 
-async function settleOver(matchId, innings, over) {
-  const stateId = overStateId(matchId, innings, over);
+async function settleOver(matchId, innings, over, cycle = 1) {
+  const stateId = overStateId(matchId, innings, over, cycle);
   const state = await overStates.findOne({ _id: stateId, settled: { $ne: true } });
-  if (!state) return;
+  if (!state) return false;
 
+  const cycleFilter = cycle > 1
+    ? { cycle }
+    : { $or: [{ cycle: 1 }, { cycle: { $exists: false } }] };
   const deliveries = await balls.find(
-    { match_id: matchId, innings, over_number: over - 1 },
+    { match_id: matchId, innings, over_number: over - 1, ...cycleFilter },
     { projection: { runs: 1 } }
   ).toArray();
   const runs = deliveries.reduce((total, delivery) => total + delivery.runs, 0);
@@ -211,6 +245,7 @@ async function settleOver(matchId, innings, over) {
     { _id: stateId, settled: { $ne: true } },
     { $set: { settled: true, actual_runs: runs, predictions } }
   );
+  return true;
 }
 
 async function getLeaderboard(matchId) {
@@ -233,11 +268,12 @@ async function getLeaderboard(matchId) {
     }
   }
 
-  const userIds = [...totals.keys()].map((id) => new ObjectId(id));
-  const people = await users.find(
-    { _id: { $in: userIds } },
-    { projection: { name: 1 } }
-  ).toArray();
+  const userIds = [...totals.keys()]
+    .filter((id) => ObjectId.isValid(id))
+    .map((id) => new ObjectId(id));
+  const people = userIds.length
+    ? await users.find({ _id: { $in: userIds } }, { projection: { name: 1 } }).toArray()
+    : [];
   const names = new Map(people.map((person) => [String(person._id), person.name]));
   return [...totals].map(([userId, score]) => ({
     userId,
@@ -341,6 +377,8 @@ async function close() {
 module.exports = {
   connect,
   initializeDemoMatch,
+  getMatchCycle,
+  startNextMatchCycle,
   ping,
   getMatches,
   getScoreboard,

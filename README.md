@@ -46,13 +46,17 @@ The server creates the `matches`, `balls`, `counters`, `users`, `sessions`,
 `over_states`, and `chat_messages` collections and indexes as needed. In
 Compass, refresh the `krikbuzz` database after the first write.
 
-## Deploy on Render
+## Deploy on Render (not Vercel)
 
-This app needs a persistent Node.js web service for its WebSocket connection
-and background demo-match simulator. In Render, create a Blueprint from this
-repository and set `MONGODB_URI` to a publicly reachable MongoDB connection
-string (for example, from MongoDB Atlas). `GEMINI_API_KEY` is optional. Do not
-use a local `127.0.0.1` MongoDB URI for a hosted deployment.
+Vercel serverless functions do not support persistent WebSocket connections
+(`/ws`) or an always-running background ball simulator, which causes
+`FUNCTION_INVOCATION_FAILED` (HTTP 500) when deploying this Express + `ws`
+server there.
+
+Deploy on a persistent Node.js host such as **Render** (using the included
+`render.yaml` Blueprint) or Railway. Set `MONGODB_URI` to a publicly reachable
+MongoDB Atlas connection string (`mongodb+srv://...`). `GEMINI_API_KEY` is
+optional. Do not use a local `127.0.0.1` MongoDB URI for a hosted deployment.
 
 ## Features and API
 
@@ -63,9 +67,12 @@ use a local `127.0.0.1` MongoDB URI for a hosted deployment.
   over; `GET /api/matches/demo/balls?since=0` provides ordered ball history.
 - `ws://localhost:3100/ws?matchId=demo&since=0` replays saved balls then streams
   new balls; the browser reconnects automatically.
-- The demo saves one ball every seven seconds. It plays two innings, with a
-  maximum of 50 overs or 10 wickets per innings, then stops. Wides and no-balls
-  do not count as legal balls. Ball sequence numbers persist and only increase.
+- The demo saves one ball every 2.5 seconds (configurable via
+  `BALL_INTERVAL_MS`). It plays two innings (max 50 overs or 10 wickets each)
+  and loops continuously into the next match cycle while keeping ball `seq`
+  numbers strictly increasing.
+- WebSocket messages include top-level `type` and `seq` (`{ type: "ball", seq, ball }`)
+  plus live `commentary`, `chat`, `leaderboard`, and `cycle_started` events.
 - Fans can make one prediction for the next over in the active innings. Picks
   lock when that over starts; exact buckets score 10 points and adjacent
   buckets score 3.

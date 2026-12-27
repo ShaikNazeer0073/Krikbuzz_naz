@@ -3,6 +3,9 @@ const state = {
   user: readStoredUser(),
   authMode: 'login',
   balls: [],
+  seenSeqs: new Set(),
+  seenChatIds: new Set(),
+  currentCycle: 1,
   lastSeq: 0,
   socket: null,
   reconnectTimer: null,
@@ -10,6 +13,7 @@ const state = {
   chatTimer: null,
   leaderboardTimer: null,
   chatLoaded: false,
+  predictedCycle: null,
   predictedInnings: null,
   predictedOver: null
 };
@@ -91,9 +95,14 @@ function computeScore(balls) {
   };
 }
 
+function getCycleBalls() {
+  return state.balls.filter((ball) => (ball.cycle || 1) === state.currentCycle);
+}
+
 function renderScore() {
+  const cycleBalls = getCycleBalls();
   const inningsScores = [1, 2].map((innings) =>
-    computeScore(state.balls.filter((ball) => ball.innings === innings))
+    computeScore(cycleBalls.filter((ball) => ball.innings === innings))
   );
   const progress = getMatchProgress();
   const score = inningsScores[progress.currentInnings - 1];
@@ -105,21 +114,22 @@ function renderScore() {
   byId('innings-summary').textContent = inningsScores.map((inningsScore, index) =>
     `Innings ${index + 1}: ${inningsScore.runs}/${inningsScore.wickets} (${inningsScore.overs} ov)`
   ).join(' · ');
-  byId('match-status').textContent = progress.matchComplete ? 'COMPLETED' :
+  byId('match-status').textContent = progress.matchComplete ? 'NEW MATCH…' :
     progress.currentInnings === 2 && inningsScores[1].legalBalls === 0 ? 'INNINGS BREAK' : 'LIVE';
   updatePredictionControls();
 }
 
 function getMatchProgress() {
+  const cycleBalls = getCycleBalls();
   const inningsScores = [1, 2].map((innings) =>
-    computeScore(state.balls.filter((ball) => ball.innings === innings))
+    computeScore(cycleBalls.filter((ball) => ball.innings === innings))
   );
   const inningsFinished = inningsScores.map((score) =>
     score.legalBalls >= 300 || score.wickets >= 10
   );
   const currentInnings = inningsFinished[0] ? 2 : 1;
   const matchComplete = inningsFinished[0] && inningsFinished[1];
-  const currentOver = state.balls.reduce(
+  const currentOver = cycleBalls.reduce(
     (max, ball) => ball.innings === currentInnings ?
       Math.max(max, ball.over_number + 1) : max,
     0
@@ -131,12 +141,15 @@ function getMatchProgress() {
 function updatePredictionControls() {
   const progress = getMatchProgress();
   const target = progress.nextOver === null ? null : {
+    cycle: state.currentCycle,
     innings: progress.currentInnings,
     over: progress.nextOver
   };
   const isFan = Boolean(state.token && state.user && state.user.role === 'fan');
   const alreadyPredicted = target &&
-    state.predictedInnings === target.innings && state.predictedOver === target.over;
+    state.predictedCycle === target.cycle &&
+    state.predictedInnings === target.innings &&
+    state.predictedOver === target.over;
   byId('prediction-over-label').textContent = target ?
     `Innings ${target.innings} · Over ${target.over}` : 'Predictions closed';
   byId('prediction-over-text').textContent = target ?
@@ -161,9 +174,10 @@ function updatePredictionControls() {
 function renderBalls() {
   const list = byId('ball-list');
   list.replaceChildren();
-  const latest = state.balls.slice(-30).reverse();
-  byId('ball-count').textContent = `${state.balls.length} balls`;
-  byId('feed-message').textContent = state.balls.length ?
+  const cycleBalls = getCycleBalls();
+  const latest = cycleBalls.slice(-30).reverse();
+  byId('ball-count').textContent = `${cycleBalls.length} balls`;
+  byId('feed-message').textContent = cycleBalls.length ?
     'Latest deliveries appear first.' : 'Waiting for the first ball…';
 
   for (const ball of latest) {
@@ -189,15 +203,44 @@ function renderBalls() {
 }
 
 function applyBall(ball) {
-  if (state.balls.some((saved) => saved.seq === ball.seq)) return;
+  if (!ball || state.seenSeqs.has(ball.seq)) return;
+  state.seenSeqs.add(ball.seq);
+  const ballCycle = ball.cycle || 1;
+  if (ballCycle > state.currentCycle) {
+    state.currentCycle = ballCycle;
+  }
   state.balls.push(ball);
   state.balls.sort((left, right) => left.seq - right.seq);
   state.lastSeq = Math.max(state.lastSeq, ball.seq);
   renderScore();
   renderBalls();
-  const score = computeScore(state.balls.filter((entry) => entry.innings === ball.innings));
+  const score = computeScore(getCycleBalls().filter((entry) => entry.innings === ball.innings));
   byId('ball-announcement').textContent =
     `Innings ${ball.innings}, over ${ball.over_number + 1}, ball ${ball.ball_number}: ${ball.commentary}. Score ${score.runs} for ${score.wickets}.`;
+}
+
+function appendChatMessage(message, announce = false) {
+  if (!message || state.seenChatIds.has(message.id)) return;
+  state.seenChatIds.add(message.id);
+  const list = byId('chat-list');
+  const item = document.createElement('li');
+  item.className = 'chat-item';
+  item.dataset.id = message.id;
+  const name = document.createElement('strong');
+  name.textContent = message.name;
+  const text = document.createElement('span');
+  text.textContent = message.text;
+  item.append(name, text);
+  list.append(item);
+  while (list.children.length > 50) {
+    const first = list.firstElementChild;
+    if (first?.dataset?.id) state.seenChatIds.delete(first.dataset.id);
+    first?.remove();
+  }
+  list.scrollTop = list.scrollHeight;
+  if (announce) {
+    byId('chat-announcement').textContent = `${message.name}: ${message.text}`;
+  }
 }
 
 function applyCommentary(seq, commentary) {
@@ -224,8 +267,15 @@ function connectSocket() {
   socket.addEventListener('message', (event) => {
     try {
       const message = JSON.parse(event.data);
-      if (message.type === 'ball') applyBall(message.ball);
+      if (message.type === 'ball') applyBall(message.ball || message);
       if (message.type === 'commentary') applyCommentary(message.seq, message.commentary);
+      if (message.type === 'chat') appendChatMessage(message.message, true);
+      if (message.type === 'leaderboard') loadLeaderboard();
+      if (message.type === 'cycle_started' && Number.isInteger(message.cycle)) {
+        state.currentCycle = Math.max(state.currentCycle, message.cycle);
+        renderScore();
+        renderBalls();
+      }
     } catch {
       byId('connection-status').textContent = 'Received an unreadable live update';
       byId('connection-status').classList.add('is-offline');
@@ -250,7 +300,9 @@ async function loadMatch() {
     const match = matchesResponse.find((item) => item.id === 'demo');
     if (!match) throw new Error('The demo match is not available.');
     byId('match-name').textContent = match.name;
+    state.currentCycle = match.cycle || 1;
     state.balls = ballsResponse.balls;
+    state.seenSeqs = new Set(state.balls.map((ball) => ball.seq));
     state.lastSeq = state.balls.reduce((max, ball) => Math.max(max, ball.seq), 0);
     renderScore();
     renderBalls();
@@ -297,23 +349,17 @@ async function loadChat() {
   try {
     const result = await api('/api/matches/demo/chat');
     const list = byId('chat-list');
-    const existingIds = new Set([...list.children].map((item) => item.dataset.id));
-    const newMessages = state.chatLoaded ?
-      result.messages.filter((message) => !existingIds.has(message.id)) : [];
-    list.replaceChildren();
+    const newMessages = state.chatLoaded
+      ? result.messages.filter((message) => !state.seenChatIds.has(message.id))
+      : [];
+    if (!state.chatLoaded) {
+      list.replaceChildren();
+      state.seenChatIds.clear();
+    }
     for (const message of result.messages) {
-      const item = document.createElement('li');
-      item.className = 'chat-item';
-      item.dataset.id = message.id;
-      const name = document.createElement('strong');
-      name.textContent = message.name;
-      const text = document.createElement('span');
-      text.textContent = message.text;
-      item.append(name, text);
-      list.append(item);
+      appendChatMessage(message, false);
     }
     if (newMessages.length) {
-      list.scrollTop = list.scrollHeight;
       const latest = newMessages[newMessages.length - 1];
       byId('chat-announcement').textContent =
         `${newMessages.length} new chat message${newMessages.length === 1 ? '' : 's'}. ${latest.name}: ${latest.text}`;
@@ -397,6 +443,7 @@ async function submitPrediction(event) {
   setMessage('prediction-message', 'Submitting prediction…');
   try {
     await api('/api/matches/demo/predictions', { method: 'POST', body: payload });
+    state.predictedCycle = state.currentCycle;
     state.predictedInnings = payload.innings;
     state.predictedOver = payload.over;
     setMessage('prediction-message', `Your pick for innings ${payload.innings}, over ${payload.over} is saved.`);
@@ -405,6 +452,7 @@ async function submitPrediction(event) {
   } catch (error) {
     setMessage('prediction-message', error.message, true);
     if (error.message === 'You already predicted for this over.') {
+      state.predictedCycle = state.currentCycle;
       state.predictedInnings = payload.innings;
       state.predictedOver = payload.over;
       updatePredictionControls();
@@ -426,13 +474,13 @@ async function submitChat(event) {
   button.disabled = true;
   setMessage('chat-message', 'Checking message…');
   try {
-    await api('/api/matches/demo/chat', {
+    const sent = await api('/api/matches/demo/chat', {
       method: 'POST',
       body: { text: input.value }
     });
     input.value = '';
+    if (sent?.message) appendChatMessage(sent.message, false);
     setMessage('chat-message', 'Message sent.');
-    await loadChat();
   } catch (error) {
     setMessage('chat-message', error.message, true);
   } finally {
@@ -491,5 +539,5 @@ updateAccount();
 loadMatch();
 loadLeaderboard();
 loadChat();
-state.chatTimer = setInterval(loadChat, 4000);
-state.leaderboardTimer = setInterval(loadLeaderboard, 10000);
+state.chatTimer = setInterval(loadChat, 30000);
+state.leaderboardTimer = setInterval(loadLeaderboard, 30000);

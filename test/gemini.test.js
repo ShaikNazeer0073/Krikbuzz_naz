@@ -61,9 +61,27 @@ test('Ask fallback does not claim unsupported player data', async () => {
   delete process.env.GEMINI_API_KEY;
   try {
     assert.equal(await classifyQuestion('Who scored the most runs?'), 'unsupported');
+    assert.equal(await classifyQuestion('Who is the top scorer?'), 'unsupported');
     assert.equal(await classifyQuestion('What is the current score?'), 'score');
     assert.equal(await classifyQuestion('How many runs in over 2?'), 'over_runs');
+    assert.equal(await classifyQuestion('How many fours have been hit?'), 'fours');
+    assert.equal(await classifyQuestion('How many sixes so far?'), 'sixes');
   } finally {
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = previousKey;
+  }
+});
+
+test('Gemini moderation falls back to local filter when API fails', async () => {
+  const previousKey = process.env.GEMINI_API_KEY;
+  const previousFetch = global.fetch;
+  process.env.GEMINI_API_KEY = 'test-key';
+  global.fetch = async () => new Response('rate limited', { status: 429 });
+  try {
+    assert.equal(await moderateChat('Nice boundary!'), false);
+    assert.equal(await moderateChat("You're an idiot."), true);
+  } finally {
+    global.fetch = previousFetch;
     if (previousKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = previousKey;
   }

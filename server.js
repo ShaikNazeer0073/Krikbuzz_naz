@@ -21,7 +21,7 @@ const {
 } = require('./lib/scoring');
 
 const DEMO_MATCH_ID = 'demo';
-const BALL_INTERVAL_MS = 7000;
+const BALL_INTERVAL_MS = Number(process.env.BALL_INTERVAL_MS || 2500);
 const SESSION_DAYS = 30;
 const CHAT_WINDOW_MS = 10_000;
 const CHAT_MAX_MESSAGES = 5;
@@ -46,6 +46,13 @@ const webSocketServer = new WebSocketServer({ noServer: true });
 const subscribers = new Map();
 const chatAttempts = new Map();
 
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', process.env.CORS_ORIGIN || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json({ limit: '16kb' }));
 
@@ -133,6 +140,7 @@ app.post('/api/matches/:id/predictions', authenticate, requireFan, asyncRoute(as
 
   const result = await database.submitPrediction({
     matchId: req.params.id,
+    cycle: scoreboard.cycle,
     innings,
     over,
     userId: String(req.user._id),
@@ -177,6 +185,7 @@ app.post('/api/matches/:id/chat', authenticate, asyncRoute(async (req, res) => {
       name: req.user.name,
       text
     });
+    publishEvent({ type: 'chat', message });
     res.status(201).json({ message });
   } catch (error) {
     releaseChatSlot(userId, reservation);
@@ -196,24 +205,54 @@ app.post('/api/matches/:id/ask', asyncRoute(async (req, res) => {
   }
 
   const intent = await classifyQuestion(question);
-  const progress = getMatchProgress(balls);
+  const activeCycle = await database.getMatchCycle(req.params.id);
+  const progress = getMatchProgress(balls, activeCycle);
+  const cycleBalls = balls.filter((ball) => (ball.cycle || 1) === activeCycle);
+  const inningsBalls = cycleBalls.filter((ball) => ball.innings === progress.currentInnings);
   const summary = progress.innings[progress.currentInnings - 1];
-  const latest = balls[balls.length - 1];
+  const latest = cycleBalls[cycleBalls.length - 1] || balls[balls.length - 1];
+  const fours = inningsBalls.filter((ball) => ball.extra_type === 'none' && ball.runs === 4).length;
+  const sixes = inningsBalls.filter((ball) => ball.extra_type === 'none' && ball.runs === 6).length;
+  const dotBalls = inningsBalls.filter((ball) => ball.extra_type === 'none' && ball.runs === 0 && ball.wickets === 0).length;
+  const wides = inningsBalls.filter((ball) => ball.extra_type === 'wide').length;
+  const noBalls = inningsBalls.filter((ball) => ball.extra_type === 'no_ball').length;
+  const extras = inningsBalls
+    .filter((ball) => ball.extra_type !== 'none')
+    .reduce((total, ball) => total + ball.runs, 0);
+
   const answers = {
     score: `Innings ${progress.currentInnings} is ${summary.runs}/${summary.wickets} in ${summary.overs} overs.`,
     overs: `Innings ${progress.currentInnings} has bowled ${summary.overs} overs.`,
     run_rate: `The run rate is ${summary.runRate.toFixed(2)} runs per over.`,
     wickets: `${summary.wickets} wicket${summary.wickets === 1 ? '' : 's'} have fallen in innings ${progress.currentInnings}.`,
     last_ball: latest ? describeBall(latest) : null,
-    recent: `The last ${Math.min(6, balls.length)} deliveries, oldest first, added ${balls.slice(-6).map((ball) => ball.runs).join(', ')} runs.`
+    recent: `The last ${Math.min(6, cycleBalls.length)} deliveries, oldest first, added ${cycleBalls.slice(-6).map((ball) => ball.runs).join(', ')} runs.`,
+    fours: `There ${fours === 1 ? 'has been' : 'have been'} ${fours} four${fours === 1 ? '' : 's'} in innings ${progress.currentInnings}.`,
+    sixes: `There ${sixes === 1 ? 'has been' : 'have been'} ${sixes} six${sixes === 1 ? '' : 'es'} in innings ${progress.currentInnings}.`,
+    dot_balls: `There ${dotBalls === 1 ? 'has been' : 'have been'} ${dotBalls} dot ball${dotBalls === 1 ? '' : 's'} in innings ${progress.currentInnings}.`,
+    wides: `There ${wides === 1 ? 'has been' : 'have been'} ${wides} wide${wides === 1 ? '' : 's'} in innings ${progress.currentInnings}.`,
+    no_balls: `There ${noBalls === 1 ? 'has been' : 'have been'} ${noBalls} no-ball${noBalls === 1 ? '' : 's'} in innings ${progress.currentInnings}.`,
+    extras: `Extras total ${extras} run${extras === 1 ? '' : 's'} in innings ${progress.currentInnings} (${wides} wide${wides === 1 ? '' : 's'}, ${noBalls} no-ball${noBalls === 1 ? '' : 's'}).`,
+    innings_summary: progress.innings.map((inn) =>
+      `Innings ${inn.innings}: ${inn.runs}/${inn.wickets} in ${inn.overs} overs (RR ${inn.runRate.toFixed(2)})`
+    ).join('. ') + '.'
   };
+  if (intent === 'highest_over') {
+    const overTotals = new Map();
+    for (const ball of inningsBalls) {
+      const overNum = ball.over_number + 1;
+      overTotals.set(overNum, (overTotals.get(overNum) || 0) + ball.runs);
+    }
+    if (overTotals.size) {
+      const [bestOver, bestRuns] = [...overTotals.entries()].sort((a, b) => b[1] - a[1])[0];
+      answers.highest_over = `The highest-scoring over in innings ${progress.currentInnings} is over ${bestOver} with ${bestRuns} run${bestRuns === 1 ? '' : 's'}.`;
+    }
+  }
   if (intent === 'over_runs') {
     const requestedOver = question.toLowerCase().match(/\bover\s*(\d+)\b/);
     if (requestedOver) {
       const overNumber = Number(requestedOver[1]);
-      const overBalls = balls.filter((ball) =>
-        ball.innings === progress.currentInnings && ball.over_number + 1 === overNumber
-      );
+      const overBalls = inningsBalls.filter((ball) => ball.over_number + 1 === overNumber);
       if (overBalls.length) {
         const overRuns = overBalls.reduce((total, ball) => total + ball.runs, 0);
         answers.over_runs = `Over ${overNumber} has ${overRuns} recorded run${overRuns === 1 ? '' : 's'}.`;
@@ -379,25 +418,32 @@ function describeBall(ball) {
 
 async function replayBalls(webSocket, state) {
   const balls = await database.getBalls(DEMO_MATCH_ID, state.lastSent);
-  for (const ball of balls) sendEvent(webSocket, state, { type: 'ball', ball });
+  for (const ball of balls) sendEvent(webSocket, state, { type: 'ball', seq: ball.seq, ball });
 
   state.replaying = false;
-  state.pending.sort((left, right) => {
-    const leftSeq = left.type === 'ball' ? left.ball.seq : left.seq;
-    const rightSeq = right.type === 'ball' ? right.ball.seq : right.seq;
-    const sequenceOrder = leftSeq - rightSeq;
-    if (sequenceOrder !== 0) return sequenceOrder;
+  const seqEvents = [];
+  const otherEvents = [];
+  for (const event of state.pending) {
+    if (event.type === 'ball' || event.type === 'commentary') seqEvents.push(event);
+    else otherEvents.push(event);
+  }
+  seqEvents.sort((left, right) => {
+    const leftSeq = left.seq ?? left.ball.seq;
+    const rightSeq = right.seq ?? right.ball.seq;
+    if (leftSeq !== rightSeq) return leftSeq - rightSeq;
     return left.type === 'ball' ? -1 : right.type === 'ball' ? 1 : 0;
   });
-  for (const event of state.pending) sendEvent(webSocket, state, event);
+  for (const event of seqEvents) sendEvent(webSocket, state, event);
+  for (const event of otherEvents) sendEvent(webSocket, state, event);
   state.pending.length = 0;
 }
 
 function sendEvent(webSocket, state, event) {
   if (webSocket.readyState !== WebSocket.OPEN) return;
   if (event.type === 'ball') {
-    if (event.ball.seq <= state.lastSent) return;
-    state.lastSent = event.ball.seq;
+    const seq = event.seq ?? event.ball.seq;
+    if (seq <= state.lastSent) return;
+    state.lastSent = seq;
   }
   webSocket.send(JSON.stringify(event));
 }
@@ -409,6 +455,7 @@ function publishEvent(event) {
   }
 }
 
+let currentCycle = 1;
 let currentInnings = 1;
 let legalBallCount = 0n;
 let wicketsInCurrentInnings = 0;
@@ -416,7 +463,6 @@ let outcomeIndex = 0;
 let demoBallQueue = Promise.resolve();
 let simulationTimer;
 let shuttingDown = false;
-let matchComplete = false;
 
 function insertDemoBall() {
   const pending = demoBallQueue.then(insertNextDemoBall);
@@ -425,10 +471,10 @@ function insertDemoBall() {
 }
 
 async function insertNextDemoBall() {
-  if (matchComplete) throw httpError(409, 'The demo match is complete.');
   const outcome = DEMO_OUTCOMES[outcomeIndex % DEMO_OUTCOMES.length];
   outcomeIndex += 1;
   const ball = {
+    cycle: currentCycle,
     innings: currentInnings,
     over_number: Number(legalBallCount / 6n),
     ball_number: Number(legalBallCount % 6n) + 1,
@@ -437,33 +483,47 @@ async function insertNextDemoBall() {
     extra_type: outcome.extra_type ?? 'none'
   };
 
-  await database.markOverStarted(DEMO_MATCH_ID, ball.innings, ball.over_number + 1);
+  await database.markOverStarted(DEMO_MATCH_ID, ball.innings, ball.over_number + 1, currentCycle);
   ball.commentary = commentaryTemplate(ball);
   const savedBall = await database.insertBall(ball);
   if (savedBall.extra_type === 'none') legalBallCount += 1n;
   wicketsInCurrentInnings += savedBall.wickets;
-  publishEvent({ type: 'ball', ball: savedBall });
+  publishEvent({ type: 'ball', seq: savedBall.seq, ball: savedBall });
 
   const inningsEnded = legalBallCount >= BigInt(MAX_LEGAL_BALLS_PER_INNINGS) ||
     wicketsInCurrentInnings >= MAX_WICKETS_PER_INNINGS;
   const overEnded = savedBall.extra_type === 'none' && savedBall.ball_number === 6;
   if (overEnded || inningsEnded) {
-    await database.settleOver(DEMO_MATCH_ID, savedBall.innings, savedBall.over_number + 1)
-      .catch((error) => console.error('Could not settle over predictions:', error.message));
+    const settled = await database.settleOver(
+      DEMO_MATCH_ID,
+      savedBall.innings,
+      savedBall.over_number + 1,
+      currentCycle
+    ).catch((error) => {
+      console.error('Could not settle over predictions:', error.message);
+      return false;
+    });
+    if (settled) publishEvent({ type: 'leaderboard' });
   }
   if (inningsEnded) {
     await database.cancelUnstartedOver(
       DEMO_MATCH_ID,
       savedBall.innings,
-      savedBall.over_number + 2
+      savedBall.over_number + 2,
+      currentCycle
     );
     if (currentInnings === 1) {
       currentInnings = 2;
       legalBallCount = 0n;
       wicketsInCurrentInnings = 0;
     } else {
-      matchComplete = true;
-      await database.setMatchStatus(DEMO_MATCH_ID, 'completed');
+      currentCycle += 1;
+      currentInnings = 1;
+      legalBallCount = 0n;
+      wicketsInCurrentInnings = 0;
+      await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
+      publishEvent({ type: 'cycle_started', cycle: currentCycle });
+      publishEvent({ type: 'leaderboard' });
     }
   }
   void generateCommentary(savedBall).then(async (commentary) => {
@@ -477,14 +537,14 @@ async function insertNextDemoBall() {
 }
 
 function scheduleNextBall() {
-  if (shuttingDown || matchComplete) return;
+  if (shuttingDown) return;
   simulationTimer = setTimeout(async () => {
     try {
       await insertDemoBall();
     } catch (error) {
       console.error('Could not save demo ball:', error.message);
     }
-    if (!matchComplete) scheduleNextBall();
+    scheduleNextBall();
   }, BALL_INTERVAL_MS);
 }
 
@@ -517,12 +577,21 @@ async function start() {
   await database.connect(process.env.MONGODB_URI);
   await database.initializeDemoMatch(DEMO_MATCH_ID, 'Krikbuzz Demo Match');
   const existingBalls = await database.getBalls(DEMO_MATCH_ID, 0);
-  const progress = getMatchProgress(existingBalls);
-  currentInnings = progress.currentInnings;
-  legalBallCount = BigInt(progress.innings[currentInnings - 1].legalBalls);
-  wicketsInCurrentInnings = progress.innings[currentInnings - 1].wickets;
-  matchComplete = progress.matchComplete;
-  if (matchComplete) await database.setMatchStatus(DEMO_MATCH_ID, 'completed');
+  const storedCycle = await database.getMatchCycle(DEMO_MATCH_ID);
+  const progress = getMatchProgress(existingBalls, storedCycle);
+  currentCycle = progress.cycle;
+  if (progress.matchComplete) {
+    currentCycle += 1;
+    currentInnings = 1;
+    legalBallCount = 0n;
+    wicketsInCurrentInnings = 0;
+    await database.startNextMatchCycle(DEMO_MATCH_ID, currentCycle);
+  } else {
+    currentInnings = progress.currentInnings;
+    legalBallCount = BigInt(progress.innings[currentInnings - 1].legalBalls);
+    wicketsInCurrentInnings = progress.innings[currentInnings - 1].wickets;
+    await database.setMatchStatus(DEMO_MATCH_ID, 'live');
+  }
   for (const ball of existingBalls) {
     if (!ball.commentary) {
       await database.updateCommentary(ball.seq, commentaryTemplate(ball));
@@ -540,12 +609,11 @@ async function start() {
   });
 
   console.log(`Krikbuzz Live server listening on http://localhost:${port}`);
-  console.log(`Demo match "${DEMO_MATCH_ID}" is generating two innings of up to 50 overs every 7 seconds.`);
-  if (matchComplete) console.log('The demo match is complete; simulation is stopped.');
+  console.log(`Demo match "${DEMO_MATCH_ID}" (cycle ${currentCycle}) is looping every ${BALL_INTERVAL_MS}ms.`);
   if (!process.env.GEMINI_API_KEY) {
     console.warn('GEMINI_API_KEY is unset; commentary uses templates and chat uses local moderation.');
   }
-  if (!matchComplete) scheduleNextBall();
+  scheduleNextBall();
 }
 
 async function shutdown(signal) {
